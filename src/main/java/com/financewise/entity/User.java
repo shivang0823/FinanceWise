@@ -27,8 +27,14 @@ public class User {
     @Column(nullable = false, unique = true, length = 150)
     private String email;
 
-    @Column(nullable = false, length = 255)
+    @Column(length = 255)
     private String passwordHash;
+
+    @Column(length = 20)
+    private String authProvider = "LOCAL";
+
+    @Column(length = 100)
+    private String providerId;
 
     @Column(nullable = false, length = 3)
     private String preferredCurrency = "USD";
@@ -41,6 +47,9 @@ public class User {
         this.createdAt = LocalDateTime.now();
         if (this.preferredCurrency == null || this.preferredCurrency.isBlank()) {
             this.preferredCurrency = "USD";
+        }
+        if (this.authProvider == null || this.authProvider.isBlank()) {
+            this.authProvider = "LOCAL";
         }
     }
 
@@ -74,6 +83,22 @@ public class User {
 
     public void setPasswordHash(String passwordHash) {
         this.passwordHash = passwordHash;
+    }
+
+    public String getAuthProvider() {
+        return authProvider;
+    }
+
+    public void setAuthProvider(String authProvider) {
+        this.authProvider = authProvider;
+    }
+
+    public String getProviderId() {
+        return providerId;
+    }
+
+    public void setProviderId(String providerId) {
+        this.providerId = providerId;
     }
 
     public String getPreferredCurrency() {

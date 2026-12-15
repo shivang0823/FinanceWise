@@ -24,6 +24,12 @@ public class CustomUserDetailsService implements UserDetailsService {
         User user = userRepository.findByEmailIgnoreCase(email.trim())
                 .orElseThrow(() -> new UsernameNotFoundException("No account found for email: " + email));
 
+        if (!"LOCAL".equalsIgnoreCase(user.getAuthProvider())
+                || user.getPasswordHash() == null
+                || user.getPasswordHash().isBlank()) {
+            throw new UsernameNotFoundException("Account uses OAuth2 social login: " + email);
+        }
+
         return org.springframework.security.core.userdetails.User.withUsername(user.getEmail())
                 .password(user.getPasswordHash())
                 .roles("USER")

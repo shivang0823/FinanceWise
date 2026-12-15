@@ -1,6 +1,8 @@
 // Centralized REST API client for FinanceWise Spring Boot backend
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080').replace(/\/+$/, '');
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080'
+).replace(/\/+$/, '');
 
 /**
  * Sends a JSON request to the Spring Boot backend with HttpOnly session cookies enabled.

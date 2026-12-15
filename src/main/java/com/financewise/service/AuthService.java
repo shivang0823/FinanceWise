@@ -21,6 +21,8 @@ import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.UUID;
+
 /**
  * Handles user registration, session login/logout, and active user resolution.
  */
@@ -59,6 +61,7 @@ public class AuthService {
         user.setFullName(request.fullName().trim());
         user.setEmail(normalizedEmail);
         user.setPasswordHash(passwordEncoder.encode(request.password()));
+        user.setAuthProvider("LOCAL");
         user.setPreferredCurrency(
                 request.preferredCurrency() == null || request.preferredCurrency().isBlank()
                         ? "USD"
@@ -76,10 +79,58 @@ public class AuthService {
             HttpServletResponse httpResponse
     ) {
         String normalizedEmail = request.email().trim().toLowerCase();
+        User existing = userRepository.findByEmailIgnoreCase(normalizedEmail).orElse(null);
+        if (existing != null && (!"LOCAL".equalsIgnoreCase(existing.getAuthProvider())
+                || existing.getPasswordHash() == null
+                || existing.getPasswordHash().isBlank())) {
+            throw new ApiException(
+                    HttpStatus.UNAUTHORIZED,
+                    "This account uses GitHub sign-in. Please continue with GitHub."
+            );
+        }
+
         authenticateSession(normalizedEmail, request.password(), httpRequest, httpResponse);
         User user = userRepository.findByEmailIgnoreCase(normalizedEmail)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Invalid email or password."));
         return toProfile(user);
+    }
+
+    @Transactional
+    public User findOrCreateOAuthUser(String authProvider, String providerId, String email, String fullName) {
+        String provider = authProvider.trim().toUpperCase();
+        String normalizedEmail = email.trim().toLowerCase();
+        String resolvedName = (fullName == null || fullName.isBlank())
+                ? normalizedEmail.split("@")[0]
+                : fullName.trim();
+        if (resolvedName.length() > 100) {
+            resolvedName = resolvedName.substring(0, 100);
+        }
+
+        User user = userRepository.findByAuthProviderAndProviderId(provider, providerId)
+                .or(() -> userRepository.findByEmailIgnoreCase(normalizedEmail))
+                .orElseGet(User::new);
+
+        if (user.getId() == null) {
+            user.setEmail(normalizedEmail);
+            user.setFullName(resolvedName);
+            user.setAuthProvider(provider);
+            user.setProviderId(providerId);
+            // Random unguessable BCrypt hash keeps compatibility with pre-existing PASSWORD_HASH NOT NULL columns
+            user.setPasswordHash(passwordEncoder.encode(UUID.randomUUID().toString()));
+            user.setPreferredCurrency("USD");
+        } else {
+            if (user.getProviderId() == null || user.getProviderId().isBlank()) {
+                user.setProviderId(providerId);
+            }
+            if (user.getAuthProvider() == null || user.getAuthProvider().isBlank()) {
+                user.setAuthProvider(provider);
+            }
+            if (user.getFullName() == null || user.getFullName().isBlank()) {
+                user.setFullName(resolvedName);
+            }
+        }
+
+        return userRepository.save(user);
     }
 
     public void logout(HttpServletRequest httpRequest, HttpServletResponse httpResponse) {
@@ -145,7 +196,8 @@ public class AuthService {
                 user.getId(),
                 user.getFullName(),
                 user.getEmail(),
-                user.getPreferredCurrency()
+                user.getPreferredCurrency(),
+                user.getAuthProvider() == null ? "LOCAL" : user.getAuthProvider()
         );
     }
 }

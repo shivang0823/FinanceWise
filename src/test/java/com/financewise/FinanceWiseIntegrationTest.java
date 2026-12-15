@@ -2,18 +2,30 @@ package com.financewise;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.financewise.entity.User;
+import com.financewise.service.AuthService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
+import org.springframework.security.oauth2.core.user.OAuth2User;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.List;
+import java.util.Map;
+
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
@@ -34,6 +46,9 @@ class FinanceWiseIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private AuthService authService;
 
     @Test
     void calculatorEndpointsComputeExpectedValuesAndValidateInputs() throws Exception {
@@ -418,6 +433,67 @@ class FinanceWiseIntegrationTest {
                 .andExpect(jsonPath("$.paths['/api/dashboard/summary']").exists())
                 .andExpect(jsonPath("$.paths['/api/budget/plans/{id}'].put").exists())
                 .andExpect(jsonPath("$.paths['/api/savings/goals/{id}/contribute'].patch").exists());
+    }
+
+    @Test
+    void githubOAuth2AuthorizationEndpointRedirectsToGitHub() throws Exception {
+        mockMvc.perform(get("/oauth2/authorization/github"))
+                .andExpect(status().is3xxRedirection())
+                .andExpect(header().string("Location", startsWith("https://github.com/login/oauth/authorize")));
+    }
+
+    @Test
+    void oauth2UserProvisioningAndAuthenticatedApiAccessWork() throws Exception {
+        User provisioned = authService.findOrCreateOAuthUser(
+                "GITHUB",
+                "gh-999001",
+                "github-tester@example.com",
+                "GitHub Tester"
+        );
+        assertEquals("GITHUB", provisioned.getAuthProvider());
+        assertNotNull(provisioned.getPasswordHash());
+
+        // Repeat OAuth login reuses existing account without duplicating
+        User relinked = authService.findOrCreateOAuthUser(
+                "GITHUB",
+                "gh-999001",
+                "github-tester@example.com",
+                "GitHub Tester"
+        );
+        assertEquals(provisioned.getId(), relinked.getId());
+
+        // Local password login for OAuth-only user returns 401 (never 500)
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email": "github-tester@example.com", "password": "anypassword"}
+                                """))
+                .andExpect(status().isUnauthorized());
+
+        OAuth2User oauth2User = new DefaultOAuth2User(
+                List.of(new SimpleGrantedAuthority("ROLE_USER")),
+                Map.of("email", "github-tester@example.com", "name", "GitHub Tester"),
+                "email"
+        );
+
+        mockMvc.perform(get("/api/auth/me").with(oauth2Login().oauth2User(oauth2User)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.authenticated", is(true)))
+                .andExpect(jsonPath("$.email", is("github-tester@example.com")))
+                .andExpect(jsonPath("$.authProvider", is("GITHUB")));
+
+        mockMvc.perform(post("/api/budget/plans")
+                        .with(oauth2Login().oauth2User(oauth2User))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"planName": "GitHub Plan", "currency": "USD", "income": 5000, "rent": 1500, "food": 500, "transport": 0, "entertainment": 0, "other": 0}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.planName", is("GitHub Plan")));
+
+        mockMvc.perform(get("/api/dashboard/summary").with(oauth2Login().oauth2User(oauth2User)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalBudgetPlans", is(1)));
     }
 
     private MockHttpSession registerUserAndGetSession(String fullName, String email) throws Exception {

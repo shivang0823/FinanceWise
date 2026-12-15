@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { API_BASE_URL } from '../api/apiClient';
 import { useAuth } from '../context/AuthContext';
 
 function sanitizeNextPath(rawNext) {
@@ -176,6 +177,22 @@ export default function Register() {
                       </button>
                     </div>
                   </form>
+
+                  <div className="d-flex align-items-center my-3">
+                    <hr className="flex-grow-1" />
+                    <span className="px-2 text-muted small text-uppercase">or</span>
+                    <hr className="flex-grow-1" />
+                  </div>
+
+                  <div className="d-grid">
+                    <a
+                      href={`${API_BASE_URL}/oauth2/authorization/github`}
+                      className="btn btn-dark btn-lg"
+                    >
+                      <i className="bi bi-github me-2" />
+                      Continue with GitHub
+                    </a>
+                  </div>
 
                   {error && (
                     <div className="alert alert-danger mt-3 mb-0">
