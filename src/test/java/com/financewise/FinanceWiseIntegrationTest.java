@@ -3,7 +3,11 @@ package com.financewise;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.financewise.entity.User;
+import com.financewise.security.GitHubEmailClient;
 import com.financewise.service.AuthService;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -13,6 +17,7 @@ import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.core.user.DefaultOAuth2User;
 import org.springframework.security.oauth2.core.user.OAuth2User;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -25,6 +30,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -49,6 +55,15 @@ class FinanceWiseIntegrationTest {
 
     @Autowired
     private AuthService authService;
+
+    @Autowired
+    private GitHubEmailClient gitHubEmailClient;
+
+    @Autowired
+    private RateLimiterRegistry rateLimiterRegistry;
+
+    @Autowired
+    private CircuitBreakerRegistry circuitBreakerRegistry;
 
     @Test
     void calculatorEndpointsComputeExpectedValuesAndValidateInputs() throws Exception {
@@ -494,6 +509,74 @@ class FinanceWiseIntegrationTest {
         mockMvc.perform(get("/api/dashboard/summary").with(oauth2Login().oauth2User(oauth2User)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalBudgetPlans", is(1)));
+    }
+
+    @Test
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.AFTER_METHOD)
+    void rateLimitersEnforce429TooManyRequestsOnContactAndLogin() throws Exception {
+        int remainingContact = rateLimiterRegistry.rateLimiter("contactLimiter")
+                .getMetrics()
+                .getAvailablePermissions();
+
+        for (int i = 0; i < remainingContact; i++) {
+            mockMvc.perform(post("/api/contact")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"name": "Rate Tester", "email": "rate@example.com", "subject": "Rate Limit Check", "message": "Testing contact endpoint rate limiter capacity."}
+                                    """))
+                    .andExpect(status().isCreated());
+        }
+
+        mockMvc.perform(post("/api/contact")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name": "Rate Tester", "email": "rate@example.com", "subject": "Rate Limit Check", "message": "This request should be rejected with 429 Too Many Requests."}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "60"))
+                .andExpect(jsonPath("$.status", is(429)))
+                .andExpect(jsonPath("$.error", is("Too Many Requests")));
+
+        int remainingLogin = rateLimiterRegistry.rateLimiter("loginLimiter")
+                .getMetrics()
+                .getAvailablePermissions();
+
+        for (int i = 0; i < remainingLogin; i++) {
+            mockMvc.perform(post("/api/auth/login")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"email": "nonexistent@example.com", "password": "wrongpassword"}
+                                    """))
+                    .andExpect(status().isUnauthorized());
+        }
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email": "nonexistent@example.com", "password": "wrongpassword"}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "60"))
+                .andExpect(jsonPath("$.status", is(429)))
+                .andExpect(jsonPath("$.error", is("Too Many Requests")));
+    }
+
+    @Test
+    void githubEmailCircuitBreakerOpensOnFailuresAndFallsBackGracefully() {
+        CircuitBreaker breaker = circuitBreakerRegistry.circuitBreaker("githubEmailBreaker");
+        breaker.reset();
+        assertEquals(CircuitBreaker.State.CLOSED, breaker.getState());
+
+        // minimum-number-of-calls=3 with 100% failure rate (>50% threshold) trips breaker to OPEN
+        for (int i = 0; i < 3; i++) {
+            String fallbackResult = gitHubEmailClient.fetchPrimaryEmail("dummy-token");
+            assertNull(fallbackResult);
+        }
+
+        assertEquals(CircuitBreaker.State.OPEN, breaker.getState());
+        // Subsequent call in OPEN state still invokes graceful fallback without throwing
+        assertNull(gitHubEmailClient.fetchPrimaryEmail("dummy-token"));
+        breaker.reset();
     }
 
     private MockHttpSession registerUserAndGetSession(String fullName, String email) throws Exception {

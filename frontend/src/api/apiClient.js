@@ -24,8 +24,14 @@ export async function apiFetch(path, options = {}) {
   const data = contentType.includes('application/json') ? await response.json() : null;
 
   if (!response.ok) {
-    const error = new Error((data && data.message) || `Request failed (${response.status})`);
+    const defaultMessage =
+      response.status === 429
+        ? 'Too many requests. Please wait a minute and try again.'
+        : `Request failed (${response.status})`;
+    const error = new Error((data && data.message) || defaultMessage);
     error.status = response.status;
+    error.isRateLimited = response.status === 429;
+    error.retryAfter = response.headers.get('Retry-After');
     error.fieldErrors = (data && data.fieldErrors) || {};
     throw error;
   }

@@ -5,6 +5,7 @@ import com.financewise.dto.LoginRequest;
 import com.financewise.dto.RegisterRequest;
 import com.financewise.dto.UserProfileResponse;
 import com.financewise.service.AuthService;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -41,6 +42,7 @@ public class AuthController {
     }
 
     @PostMapping("/login")
+    @RateLimiter(name = "loginLimiter")
     public ResponseEntity<UserProfileResponse> login(
             @Valid @RequestBody LoginRequest request,
             HttpServletRequest httpRequest,

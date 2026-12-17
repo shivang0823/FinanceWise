@@ -23,11 +23,13 @@ export default function Login() {
       ? 'GitHub sign-in failed or was cancelled. Please try again.'
       : ''
   );
+  const [rateLimited, setRateLimited] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setRateLimited(false);
     const trimmedEmail = email.trim();
 
     if (!trimmedEmail || !password) {
@@ -45,6 +47,7 @@ export default function Login() {
       await login({ email: trimmedEmail, password });
       navigate(sanitizeNextPath(searchParams.get('next')), { replace: true });
     } catch (err) {
+      setRateLimited(Boolean(err.isRateLimited || err.status === 429));
       setError(err.message);
     } finally {
       setSubmitting(false);
@@ -141,8 +144,12 @@ export default function Login() {
                   </div>
 
                   {error && (
-                    <div className="alert alert-danger mt-3 mb-0">
-                      <i className="bi bi-exclamation-triangle-fill me-2" />
+                    <div className={`alert ${rateLimited ? 'alert-warning' : 'alert-danger'} mt-3 mb-0`}>
+                      <i
+                        className={`bi ${
+                          rateLimited ? 'bi-hourglass-split' : 'bi-exclamation-triangle-fill'
+                        } me-2`}
+                      />
                       {error}
                     </div>
                   )}

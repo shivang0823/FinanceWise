@@ -71,7 +71,7 @@ export default function ContactForm() {
         setFieldStatus({});
       }, 3000);
     } catch (err) {
-      if (err.fieldErrors) {
+      if (err.fieldErrors && Object.keys(err.fieldErrors).length > 0) {
         setFieldStatus((prev) => {
           const updated = { ...prev };
           Object.keys(err.fieldErrors).forEach((key) => {
@@ -80,7 +80,10 @@ export default function ContactForm() {
           return updated;
         });
       }
-      setFeedback({ type: 'danger', text: err.message });
+      setFeedback({
+        type: err.isRateLimited || err.status === 429 ? 'warning' : 'danger',
+        text: err.message
+      });
     } finally {
       setSubmitting(false);
     }
@@ -200,7 +203,11 @@ export default function ContactForm() {
           <div className={`alert alert-${feedback.type} mt-3 mb-0`}>
             <i
               className={`bi ${
-                feedback.type === 'success' ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill'
+                feedback.type === 'success'
+                  ? 'bi-check-circle-fill'
+                  : feedback.type === 'warning'
+                  ? 'bi-hourglass-split'
+                  : 'bi-exclamation-triangle-fill'
               } me-2`}
             />
             {feedback.text}
