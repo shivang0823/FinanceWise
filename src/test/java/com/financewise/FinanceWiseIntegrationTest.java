@@ -9,9 +9,18 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -45,7 +54,24 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@Import(FinanceWiseIntegrationTest.TestAiConfig.class)
 class FinanceWiseIntegrationTest {
+
+    @TestConfiguration
+    static class TestAiConfig {
+        @Bean
+        @Primary
+        ChatModel stubChatModel() {
+            return new ChatModel() {
+                @Override
+                public ChatResponse call(Prompt prompt) {
+                    return new ChatResponse(List.of(
+                            new Generation(new AssistantMessage("Try the 50-30-20 budgeting rule."))
+                    ));
+                }
+            };
+        }
+    }
 
     @Autowired
     private MockMvc mockMvc;
@@ -577,6 +603,39 @@ class FinanceWiseIntegrationTest {
         // Subsequent call in OPEN state still invokes graceful fallback without throwing
         assertNull(gitHubEmailClient.fetchPrimaryEmail("dummy-token"));
         breaker.reset();
+    }
+
+    @Test
+    void aiAskEndpointRequiresAuthValidatesInputAndReturnsAnswer() throws Exception {
+        // Anonymous requests are rejected with 401 JSON
+        mockMvc.perform(post("/api/ai/ask")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"question": "How should I start budgeting?"}
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status", is(401)));
+
+        MockHttpSession session = registerUserAndGetSession("AI User", "ai-user@example.com");
+
+        // Blank question returns 400 with fieldErrors
+        mockMvc.perform(post("/api/ai/ask")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"question": "   "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.question").exists());
+
+        mockMvc.perform(post("/api/ai/ask")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"question": "How should I start budgeting?"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.answer", is("Try the 50-30-20 budgeting rule.")));
     }
 
     private MockHttpSession registerUserAndGetSession(String fullName, String email) throws Exception {
