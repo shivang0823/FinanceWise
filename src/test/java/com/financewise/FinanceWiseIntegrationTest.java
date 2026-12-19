@@ -2,9 +2,14 @@ package com.financewise;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.financewise.ai.UserFinanceTools;
 import com.financewise.entity.User;
+import com.financewise.repository.BudgetPlanRepository;
+import com.financewise.repository.SavingsGoalRepository;
+import com.financewise.repository.UserRepository;
 import com.financewise.security.GitHubEmailClient;
 import com.financewise.service.AuthService;
+import com.financewise.service.CalculatorService;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
@@ -13,7 +18,11 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.model.tool.ToolCallingChatOptions;
+import org.springframework.ai.model.tool.ToolCallingManager;
+import org.springframework.ai.model.tool.ToolExecutionResult;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -31,8 +40,11 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -40,6 +52,7 @@ import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -60,14 +73,70 @@ class FinanceWiseIntegrationTest {
     @TestConfiguration
     static class TestAiConfig {
         @Bean
+        AtomicReference<String> lastAiPrompt() {
+            return new AtomicReference<>("");
+        }
+
+        @Bean
         @Primary
-        ChatModel stubChatModel() {
+        ChatModel stubChatModel(AtomicReference<String> lastAiPrompt) {
+            ToolCallingManager toolCallingManager = ToolCallingManager.builder().build();
             return new ChatModel() {
                 @Override
                 public ChatResponse call(Prompt prompt) {
+                    String content = prompt.getContents();
+                    lastAiPrompt.set(content == null ? "" : content);
+
+                    if (content != null && content.contains("SAVED BUDGET PLANS")) {
+                        String json = """
+                                {
+                                  "healthScore": 78,
+                                  "healthStatus": "Good",
+                                  "summary": "You maintain a healthy monthly surplus and are actively funding your Emergency Fund.",
+                                  "strengths": ["Consistent monthly surplus", "Active emergency fund contributions"],
+                                  "actionSteps": [
+                                    "Automate a monthly transfer to your Emergency Fund.",
+                                    "Cap entertainment spending at 10% of net income.",
+                                    "Review your savings rate quarterly."
+                                  ],
+                                  "goalTip": "Increase your Emergency Fund contribution by 2000 INR/month to finish sooner.",
+                                  "currency": "INR",
+                                  "hasSavedData": true
+                                }
+                                """;
+                        return new ChatResponse(List.of(new Generation(new AssistantMessage(json))));
+                    }
+                    if (content != null && content.contains("FinanceWise AI Financial Coach")) {
+                        // Exercise Spring AI's real ToolCallingManager so UserFinanceTools @Tool execution is verified offline.
+                        if (prompt.getOptions() instanceof ToolCallingChatOptions toolOptions
+                                && !toolOptions.getToolCallbacks().isEmpty()) {
+                            AssistantMessage.ToolCall toolCall = new AssistantMessage.ToolCall(
+                                    "call-test-1",
+                                    "function",
+                                    "getMySavingsGoals",
+                                    "{}"
+                            );
+                            AssistantMessage toolRequest = new AssistantMessage(
+                                    "",
+                                    Map.of(),
+                                    List.of(toolCall)
+                            );
+                            ChatResponse toolCallResponse = new ChatResponse(List.of(new Generation(toolRequest)));
+                            ToolExecutionResult executionResult = toolCallingManager.executeToolCalls(prompt, toolCallResponse);
+                            assertNotNull(executionResult);
+                        }
+                        return new ChatResponse(List.of(
+                                new Generation(new AssistantMessage("Based on your FinanceWise tools and guidelines, aim for 3 to 6 months of essential expenses."))
+                        ));
+                    }
                     return new ChatResponse(List.of(
                             new Generation(new AssistantMessage("Try the 50-30-20 budgeting rule."))
                     ));
+                }
+
+                @Override
+                public ChatOptions getDefaultOptions() {
+                    return ToolCallingChatOptions.builder().build();
                 }
             };
         }
@@ -90,6 +159,21 @@ class FinanceWiseIntegrationTest {
 
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private BudgetPlanRepository budgetPlanRepository;
+
+    @Autowired
+    private SavingsGoalRepository savingsGoalRepository;
+
+    @Autowired
+    private CalculatorService calculatorService;
+
+    @Autowired
+    private AtomicReference<String> lastAiPrompt;
 
     @Test
     void calculatorEndpointsComputeExpectedValuesAndValidateInputs() throws Exception {
@@ -636,6 +720,227 @@ class FinanceWiseIntegrationTest {
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.answer", is("Try the 50-30-20 budgeting rule.")));
+    }
+
+    @Test
+    void aiAnalyzeEndpointRequiresAuthHandlesEmptyDataAndReturnsStructuredAdvice() throws Exception {
+        // Anonymous requests are rejected with 401 JSON
+        mockMvc.perform(post("/api/ai/analyze"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status", is(401)));
+
+        // Register user with INR preference and zero saved plans/goals
+        MvcResult regResult = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fullName": "Audit User", "email": "audit-user@example.com", "password": "secret123", "preferredCurrency": "INR"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        MockHttpSession session = (MockHttpSession) regResult.getRequest().getSession(false);
+
+        // No saved data -> onboarding response without calling LLM
+        mockMvc.perform(post("/api/ai/analyze").session(session))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasSavedData", is(false)))
+                .andExpect(jsonPath("$.healthScore", is(0)))
+                .andExpect(jsonPath("$.healthStatus", is("Getting Started")))
+                .andExpect(jsonPath("$.currency", is("INR")))
+                .andExpect(jsonPath("$.strengths", hasSize(1)))
+                .andExpect(jsonPath("$.actionSteps", hasSize(3)));
+
+        // Save a budget plan and savings goal for this user
+        mockMvc.perform(post("/api/budget/plans")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"planName": "Monthly INR Budget", "currency": "INR", "income": 80000, "rent": 20000, "food": 12000, "transport": 5000, "entertainment": 6000, "other": 7000}
+                                """))
+                .andExpect(status().isCreated());
+
+        MvcResult goalRes = mockMvc.perform(post("/api/savings/goals")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"goalName": "Emergency Fund", "currency": "INR", "goalAmount": 120000, "monthlySaving": 15000}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long goalId = readId(goalRes);
+
+        mockMvc.perform(patch("/api/savings/goals/" + goalId + "/contribute")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"amountAdded": 30000}
+                                """))
+                .andExpect(status().isOk());
+
+        // With saved data -> structured AiAdviceResponse parsed via BeanOutputConverter
+        mockMvc.perform(post("/api/ai/analyze").session(session))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasSavedData", is(true)))
+                .andExpect(jsonPath("$.healthScore", is(78)))
+                .andExpect(jsonPath("$.healthStatus", is("Good")))
+                .andExpect(jsonPath("$.currency", is("INR")))
+                .andExpect(jsonPath("$.strengths", hasSize(2)))
+                .andExpect(jsonPath("$.actionSteps", hasSize(3)))
+                .andExpect(jsonPath("$.goalTip").isNotEmpty());
+    }
+
+    @Test
+    void aiChatEndpointRequiresAuthValidatesInputAndReturnsReply() throws Exception {
+        // Anonymous requests are rejected with 401 JSON
+        mockMvc.perform(post("/api/ai/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"message": "How long will my emergency fund take?"}
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status", is(401)));
+
+        MockHttpSession session = registerUserAndGetSession("Chat User", "chat-user@example.com");
+
+        // Blank message returns 400 with fieldErrors
+        mockMvc.perform(post("/api/ai/chat")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"message": "   "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.message").exists());
+
+        // Valid authenticated chat request injects RAG guidelines, invokes @Tool, and returns AiChatResponse
+        mockMvc.perform(post("/api/ai/chat")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"message": "How many months of emergency fund do I need?"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message", is("How many months of emergency fund do I need?")))
+                .andExpect(jsonPath("$.reply", is("Based on your FinanceWise tools and guidelines, aim for 3 to 6 months of essential expenses.")))
+                .andExpect(jsonPath("$.model").isNotEmpty())
+                .andExpect(jsonPath("$.toolsUsed", hasSize(1)))
+                .andExpect(jsonPath("$.toolsUsed[0]", is("getMySavingsGoals")))
+                .andExpect(jsonPath("$.guidelinesUsed", hasSize(2)))
+                .andExpect(jsonPath("$.guidelinesUsed[0]", is("Emergency Fund Sizing")));
+
+        String capturedPrompt = lastAiPrompt.get();
+        assertTrue(capturedPrompt.contains("Reference Finance Guidelines:"));
+        assertTrue(capturedPrompt.contains("Emergency Fund Sizing"));
+    }
+
+    @Test
+    void userFinanceToolsComputeExactMathTrackCallsAndIsolateUsers() throws Exception {
+        MvcResult ownerReg = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fullName": "Tool Owner", "email": "tool-owner@example.com", "password": "secret123", "preferredCurrency": "INR"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        MockHttpSession ownerSession = (MockHttpSession) ownerReg.getRequest().getSession(false);
+        registerUserAndGetSession("Other Tool User", "tool-other@example.com");
+
+        User owner = userRepository.findByEmailIgnoreCase("tool-owner@example.com").orElseThrow();
+        User otherUser = userRepository.findByEmailIgnoreCase("tool-other@example.com").orElseThrow();
+
+        // Save a budget plan and savings goal for owner only
+        mockMvc.perform(post("/api/budget/plans")
+                        .session(ownerSession)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"planName": "Tool Test Budget", "currency": "INR", "income": 80000, "rent": 20000, "food": 10000, "transport": 5000, "entertainment": 5000, "other": 0}
+                                """))
+                .andExpect(status().isCreated());
+
+        MvcResult goalRes = mockMvc.perform(post("/api/savings/goals")
+                        .session(ownerSession)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"goalName": "Laptop Fund", "currency": "INR", "goalAmount": 100000, "monthlySaving": 10000}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long goalId = readId(goalRes);
+
+        mockMvc.perform(patch("/api/savings/goals/" + goalId + "/contribute")
+                        .session(ownerSession)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"amountAdded": 25000}
+                                """))
+                .andExpect(status().isOk());
+
+        List<String> ownerToolsUsed = new ArrayList<>();
+        UserFinanceTools ownerTools = new UserFinanceTools(
+                owner, budgetPlanRepository, savingsGoalRepository, calculatorService, ownerToolsUsed
+        );
+
+        String budgetSummary = ownerTools.getMyBudgetSummary();
+        assertTrue(budgetSummary.contains("Tool Test Budget"));
+        assertTrue(budgetSummary.contains("income=80000.00"));
+        assertTrue(budgetSummary.contains("remainingSavings=40000.00"));
+
+        String goalsSummary = ownerTools.getMySavingsGoals();
+        assertTrue(goalsSummary.contains("Laptop Fund"));
+        assertTrue(goalsSummary.contains("target=100000.00"));
+        assertTrue(goalsSummary.contains("saved=25000.00"));
+        assertTrue(goalsSummary.contains("remaining=75000.00"));
+
+        String timeline = ownerTools.calculateSavingsTimeline(
+                new BigDecimal("100000"),
+                new BigDecimal("25000"),
+                new BigDecimal("10000")
+        );
+        assertTrue(timeline.contains("remaining=75000.00"));
+        assertTrue(timeline.contains("monthsRequired=8"));
+        assertTrue(timeline.contains("INR"));
+
+        String alreadyReached = ownerTools.calculateSavingsTimeline(
+                new BigDecimal("50000"),
+                new BigDecimal("55000"),
+                new BigDecimal("5000")
+        );
+        assertTrue(alreadyReached.contains("Target already reached!"));
+        assertTrue(alreadyReached.contains("monthsRequired=0"));
+
+        String invalidTimeline = ownerTools.calculateSavingsTimeline(
+                new BigDecimal("50000"),
+                BigDecimal.ZERO,
+                BigDecimal.ZERO
+        );
+        assertTrue(invalidTimeline.contains("Invalid input"));
+
+        String split = ownerTools.calculateBudgetSplit(new BigDecimal("80000"));
+        assertTrue(split.contains("Needs (50%)=40000.00"));
+        assertTrue(split.contains("Wants (30%)=24000.00"));
+        assertTrue(split.contains("Savings (20%)=16000.00"));
+        assertTrue(split.contains("INR"));
+
+        String invalidSplit = ownerTools.calculateBudgetSplit(BigDecimal.ZERO);
+        assertTrue(invalidSplit.contains("Invalid input"));
+
+        assertEquals(List.of(
+                "getMyBudgetSummary",
+                "getMySavingsGoals",
+                "calculateSavingsTimeline",
+                "calculateSavingsTimeline",
+                "calculateSavingsTimeline",
+                "calculateBudgetSplit",
+                "calculateBudgetSplit"
+        ), ownerToolsUsed);
+
+        // Ensure another user's tool holder cannot see owner's records
+        List<String> otherToolsUsed = new ArrayList<>();
+        UserFinanceTools otherTools = new UserFinanceTools(
+                otherUser, budgetPlanRepository, savingsGoalRepository, calculatorService, otherToolsUsed
+        );
+        assertEquals("No saved budget plans found.", otherTools.getMyBudgetSummary());
+        assertEquals("No saved savings goals found.", otherTools.getMySavingsGoals());
+        assertEquals(List.of("getMyBudgetSummary", "getMySavingsGoals"), otherToolsUsed);
     }
 
     private MockHttpSession registerUserAndGetSession(String fullName, String email) throws Exception {
