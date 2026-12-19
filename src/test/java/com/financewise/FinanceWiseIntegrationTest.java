@@ -13,6 +13,7 @@ import com.financewise.service.CalculatorService;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -78,12 +79,24 @@ class FinanceWiseIntegrationTest {
         }
 
         @Bean
+        AtomicReference<RuntimeException> simulatedAiFailure() {
+            return new AtomicReference<>(null);
+        }
+
+        @Bean
         @Primary
-        ChatModel stubChatModel(AtomicReference<String> lastAiPrompt) {
+        ChatModel stubChatModel(
+                AtomicReference<String> lastAiPrompt,
+                AtomicReference<RuntimeException> simulatedAiFailure
+        ) {
             ToolCallingManager toolCallingManager = ToolCallingManager.builder().build();
             return new ChatModel() {
                 @Override
                 public ChatResponse call(Prompt prompt) {
+                    RuntimeException failure = simulatedAiFailure.get();
+                    if (failure != null) {
+                        throw failure;
+                    }
                     String content = prompt.getContents();
                     lastAiPrompt.set(content == null ? "" : content);
 
@@ -174,6 +187,15 @@ class FinanceWiseIntegrationTest {
 
     @Autowired
     private AtomicReference<String> lastAiPrompt;
+
+    @Autowired
+    private AtomicReference<RuntimeException> simulatedAiFailure;
+
+    @BeforeEach
+    void resetAiResilienceState() {
+        simulatedAiFailure.set(null);
+        circuitBreakerRegistry.circuitBreaker("aiServiceBreaker").reset();
+    }
 
     @Test
     void calculatorEndpointsComputeExpectedValuesAndValidateInputs() throws Exception {
@@ -719,7 +741,8 @@ class FinanceWiseIntegrationTest {
                                 {"question": "How should I start budgeting?"}
                                 """))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.answer", is("Try the 50-30-20 budgeting rule.")));
+                .andExpect(jsonPath("$.answer", is("Try the 50-30-20 budgeting rule.")))
+                .andExpect(jsonPath("$.source", is("AI")));
     }
 
     @Test
@@ -785,7 +808,8 @@ class FinanceWiseIntegrationTest {
                 .andExpect(jsonPath("$.currency", is("INR")))
                 .andExpect(jsonPath("$.strengths", hasSize(2)))
                 .andExpect(jsonPath("$.actionSteps", hasSize(3)))
-                .andExpect(jsonPath("$.goalTip").isNotEmpty());
+                .andExpect(jsonPath("$.goalTip").isNotEmpty())
+                .andExpect(jsonPath("$.source", is("AI")));
     }
 
     @Test
@@ -825,11 +849,107 @@ class FinanceWiseIntegrationTest {
                 .andExpect(jsonPath("$.toolsUsed", hasSize(1)))
                 .andExpect(jsonPath("$.toolsUsed[0]", is("getMySavingsGoals")))
                 .andExpect(jsonPath("$.guidelinesUsed", hasSize(2)))
-                .andExpect(jsonPath("$.guidelinesUsed[0]", is("Emergency Fund Sizing")));
+                .andExpect(jsonPath("$.guidelinesUsed[0]", is("Emergency Fund Sizing")))
+                .andExpect(jsonPath("$.source", is("AI")));
 
         String capturedPrompt = lastAiPrompt.get();
         assertTrue(capturedPrompt.contains("Reference Finance Guidelines:"));
         assertTrue(capturedPrompt.contains("Emergency Fund Sizing"));
+    }
+
+    @Test
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.AFTER_METHOD)
+    void aiCircuitBreakerFallsBackGracefullyAndRateLimiterReturns429() throws Exception {
+        MvcResult regResult = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fullName": "Resilience AI User", "email": "resilience-ai@example.com", "password": "secret123", "preferredCurrency": "INR"}
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        MockHttpSession session = (MockHttpSession) regResult.getRequest().getSession(false);
+
+        mockMvc.perform(post("/api/budget/plans")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"planName": "Fallback Budget", "currency": "INR", "income": 60000, "rent": 18000, "food": 10000, "transport": 4000, "entertainment": 4000, "other": 4000}
+                                """))
+                .andExpect(status().isCreated());
+
+        // Simulate upstream Gemini failure to verify @CircuitBreaker fallback methods
+        simulatedAiFailure.set(new RuntimeException("Simulated Gemini outage"));
+        try {
+            mockMvc.perform(post("/api/ai/analyze").session(session))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.source", is("FALLBACK")))
+                    .andExpect(jsonPath("$.hasSavedData", is(true)))
+                    .andExpect(jsonPath("$.currency", is("INR")))
+                    .andExpect(jsonPath("$.healthScore", org.hamcrest.Matchers.allOf(
+                            org.hamcrest.Matchers.greaterThanOrEqualTo(0),
+                            org.hamcrest.Matchers.lessThanOrEqualTo(100)
+                    )))
+                    .andExpect(jsonPath("$.actionSteps", hasSize(3)));
+
+            mockMvc.perform(post("/api/ai/chat")
+                            .session(session)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"message": "How many months of emergency fund do I need?"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.source", is("FALLBACK")))
+                    .andExpect(jsonPath("$.model", is("rule-based-fallback")))
+                    .andExpect(jsonPath("$.toolsUsed", hasSize(0)))
+                    .andExpect(jsonPath("$.guidelinesUsed", hasSize(2)))
+                    .andExpect(jsonPath("$.guidelinesUsed[0]", is("Emergency Fund Sizing")));
+
+            mockMvc.perform(post("/api/ai/ask")
+                            .session(session)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"question": "What is the 50/30/20 rule?"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.source", is("FALLBACK")))
+                    .andExpect(jsonPath("$.model", is("rule-based-fallback")));
+        } finally {
+            simulatedAiFailure.set(null);
+            circuitBreakerRegistry.circuitBreaker("aiServiceBreaker").reset();
+        }
+
+        // Exceed aiCoachLimiter on POST /api/ai/ask and verify 429 never counts as breaker failure
+        CircuitBreaker aiBreaker = circuitBreakerRegistry.circuitBreaker("aiServiceBreaker");
+        assertEquals(0, aiBreaker.getMetrics().getNumberOfFailedCalls());
+
+        int remaining = rateLimiterRegistry.rateLimiter("aiCoachLimiter")
+                .getMetrics()
+                .getAvailablePermissions();
+
+        for (int i = 0; i < remaining; i++) {
+            mockMvc.perform(post("/api/ai/ask")
+                            .session(session)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"question": "Quick budgeting tip?"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.source", is("AI")));
+        }
+
+        mockMvc.perform(post("/api/ai/ask")
+                        .session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"question": "One request too many?"}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "60"))
+                .andExpect(jsonPath("$.status", is(429)))
+                .andExpect(jsonPath("$.error", is("Too Many Requests")))
+                .andExpect(jsonPath("$.message", is("Too many requests. Please wait a minute and try again.")));
+
+        assertEquals(0, aiBreaker.getMetrics().getNumberOfFailedCalls());
     }
 
     @Test

@@ -8,6 +8,7 @@ import com.financewise.dto.AiChatResponse;
 import com.financewise.entity.User;
 import com.financewise.service.AiCoachService;
 import com.financewise.service.AuthService;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -16,6 +17,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+/**
+ * Authenticated AI Financial Coach endpoints protected by Resilience4j rate limiting.
+ *
+ * <p>Placing {@code @RateLimiter(name = "aiCoachLimiter")} at the controller boundary ensures
+ * excessive requests fail fast with HTTP 429 before touching the database, RAG vector store,
+ * or the service-layer {@code aiServiceBreaker} circuit breaker.
+ */
 @RestController
 @RequestMapping("/api/ai")
 public class AiController {
@@ -29,22 +37,24 @@ public class AiController {
     }
 
     @PostMapping("/ask")
+    @RateLimiter(name = "aiCoachLimiter")
     public ResponseEntity<AiAskResponse> ask(
             @Valid @RequestBody AiAskRequest request,
             Authentication authentication
     ) {
         authService.requireCurrentUser(authentication);
-        String answer = aiCoachService.ask(request.question());
-        return ResponseEntity.ok(new AiAskResponse(answer));
+        return ResponseEntity.ok(aiCoachService.ask(request.question()));
     }
 
     @PostMapping("/analyze")
+    @RateLimiter(name = "aiCoachLimiter")
     public ResponseEntity<AiAdviceResponse> analyze(Authentication authentication) {
         User user = authService.requireCurrentUser(authentication);
         return ResponseEntity.ok(aiCoachService.analyzeFinances(user));
     }
 
     @PostMapping("/chat")
+    @RateLimiter(name = "aiCoachLimiter")
     public ResponseEntity<AiChatResponse> chat(
             @Valid @RequestBody AiChatRequest request,
             Authentication authentication

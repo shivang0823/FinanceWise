@@ -13,6 +13,7 @@ public record AiAdviceResponse(
         List<String> actionSteps,   // 3 concrete, actionable steps tailored to their saved data
         String goalTip,             // Specific tip referencing their savings goal(s)
         String currency,            // User's preferredCurrency (e.g., INR / USD)
-        boolean hasSavedData        // false if user has 0 budget plans AND 0 savings goals
+        boolean hasSavedData,       // false if user has 0 budget plans AND 0 savings goals
+        String source               // "AI", "FALLBACK", or "GUIDE" (onboarding without saved data)
 ) {
 }

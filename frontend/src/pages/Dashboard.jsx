@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiFetch } from '../api/apiClient';
+import AiCoachPanel from '../components/AiCoachPanel';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 
@@ -188,6 +189,9 @@ export default function Dashboard() {
                   </small>
                 </div>
               </div>
+
+              {/* AI Financial Coach Panel (Phase 5.5) */}
+              <AiCoachPanel />
 
               {/* Quick Actions */}
               <h4 className="fw-bold mb-3">Quick Actions</h4>
