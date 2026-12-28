@@ -96,11 +96,12 @@ public class SecurityConfig {
                                 "/favicon.ico",
                                 "/error"
                         ).permitAll()
-                        // Public OpenAPI / Swagger UI documentation
+                        // Public OpenAPI / Swagger UI documentation and health probe
                         .requestMatchers(
                                 "/v3/api-docs/**",
                                 "/swagger-ui/**",
-                                "/swagger-ui.html"
+                                "/swagger-ui.html",
+                                "/actuator/health"
                         ).permitAll()
                         // Public OAuth2 handshake routes
                         .requestMatchers(

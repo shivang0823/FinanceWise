@@ -580,6 +580,14 @@ class FinanceWiseIntegrationTest {
                 .andExpect(jsonPath("$.paths['/api/dashboard/summary']").exists())
                 .andExpect(jsonPath("$.paths['/api/budget/plans/{id}'].put").exists())
                 .andExpect(jsonPath("$.paths['/api/savings/goals/{id}/contribute'].patch").exists());
+
+        // Only /actuator/health is permitted publicly (other actuator endpoints stay blocked)
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status", is("UP")));
+
+        mockMvc.perform(get("/actuator/env"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

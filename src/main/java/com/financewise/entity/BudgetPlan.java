@@ -12,6 +12,8 @@ import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -65,6 +67,8 @@ public class BudgetPlan {
     private BigDecimal savingsPercent;
 
     @Enumerated(EnumType.STRING)
+    // Explicitly map to VARCHAR so Hibernate 6.5 ddl-auto=validate matches Flyway's VARCHAR(20) on MySQL/TiDB.
+    @JdbcTypeCode(SqlTypes.VARCHAR)
     @Column(nullable = false, length = 20)
     private BudgetStatus status;
 
