@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+target
+data
+frontend
+*.md
+!src/main/resources/finance-guidelines.md
+*.log
+.idea
+.vscode
