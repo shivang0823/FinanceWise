@@ -4,6 +4,18 @@
 FROM maven:3.9.9-eclipse-temurin-21 AS builder
 WORKDIR /build
 
+# Use Google's Maven Central mirror to avoid Render's shared-IP 429 rate limits
+RUN mkdir -p /root/.m2 && printf '<settings>\n\
+  <mirrors>\n\
+    <mirror>\n\
+      <id>google-maven-central</id>\n\
+      <name>Google Maven Central</name>\n\
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>\n\
+      <mirrorOf>central</mirrorOf>\n\
+    </mirror>\n\
+  </mirrors>\n\
+</settings>\n' > /root/.m2/settings.xml
+
 # Copy pom.xml first to leverage Docker layer caching for dependencies
 COPY pom.xml .
 RUN mvn -B -DskipTests dependency:go-offline || true
