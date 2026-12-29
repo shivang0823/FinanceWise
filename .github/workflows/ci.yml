@@ -19,17 +19,25 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '21'
           distribution: 'temurin'
           cache: 'maven'
 
+      # Clear any potentially corrupted byte-buddy-agent jar and fetch the exact
+      # version (1.14.12) referenced by maven-surefire-plugin's -javaagent argLine in pom.xml
+      # (Spring Boot 3.3.5 manages 1.14.19, so 1.14.12 is not fetched transitively).
+      - name: Refresh byte-buddy-agent jar
+        run: |
+          rm -rf ~/.m2/repository/net/bytebuddy/byte-buddy-agent
+          mvn -B -U dependency:get -Dartifact=net.bytebuddy:byte-buddy-agent:1.14.12
+
       # FinanceWiseIntegrationTest activates the 'test' profile (H2 in-memory,
       # Flyway disabled, stubbed ChatModel, and :disabled OAuth2 fallbacks),
       # so no live TiDB Cloud, GitHub OAuth, or AI API secrets are required.
       - name: Run Maven test suite
-        run: mvn -B test
+        run: mvn -B -U test
 
   frontend-build:
     name: Frontend Build (React / Vite)
